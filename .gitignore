@@ -1,0 +1,15 @@
+# Ignore environment variables
+.env
+
+# Ignore virtual environments
+.venv/
+venv/
+
+# Ignore large media/models
+*.mp3
+*.wav
+models/
+
+# Ignore Python cache
+__pycache__/
+*.pyc
