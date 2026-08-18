@@ -239,7 +239,8 @@ async function getAuthInstance(config) {
   return {
     auth: authMod.getAuth(app),
     GoogleAuthProvider: authMod.GoogleAuthProvider,
-    signInWithPopup: authMod.signInWithPopup,
+    getRedirectResult: authMod.getRedirectResult,
+    signInWithRedirect: authMod.signInWithRedirect,
     signOut: authMod.signOut,
   };
 }
@@ -262,6 +263,33 @@ function setAuthEvent(setStateValue, payload) {
     ...payload,
     event_id: String(Date.now()),
   });
+}
+
+async function syncRedirectResult(config, setStateValue) {
+  try {
+    const { auth, getRedirectResult } = await getAuthInstance(config);
+    const result = await getRedirectResult(auth);
+    if (!result?.user) {
+      return;
+    }
+    const signedInUser = result.user;
+    setAuthEvent(setStateValue, {
+      action: "login",
+      user: {
+        uid: signedInUser.uid || "",
+        display_name: signedInUser.displayName || "",
+        email: signedInUser.email || "",
+        photo_url: signedInUser.photoURL || "",
+      },
+      error: "",
+    });
+  } catch (error) {
+    setAuthEvent(setStateValue, {
+      action: "error",
+      user: null,
+      error: error?.message || "Google sign-in failed.",
+    });
+  }
 }
 
 export default function(component) {
@@ -295,7 +323,7 @@ export default function(component) {
             <span>Sign in with Google</span>
           </span>
         </button>
-        <div class="auth-note">A Google popup will open so the user can choose or enter their Gmail account.</div>
+        <div class="auth-note">Google sign-in will open so the user can choose or enter their Gmail account.</div>
         ${lastError ? `<div class="auth-status error">${escapeHtml(lastError)}</div>` : ""}
       </div>
     `;
@@ -308,21 +336,10 @@ export default function(component) {
     btn.onclick = async () => {
       try {
         setBusy(root, "Opening Google sign-in...");
-        const { auth, GoogleAuthProvider, signInWithPopup } = await getAuthInstance(config);
+        const { auth, GoogleAuthProvider, signInWithRedirect } = await getAuthInstance(config);
         const provider = new GoogleAuthProvider();
         provider.setCustomParameters({ prompt: "select_account" });
-        const result = await signInWithPopup(auth, provider);
-        const signedInUser = result.user;
-        setAuthEvent(setStateValue, {
-          action: "login",
-          user: {
-            uid: signedInUser.uid || "",
-            display_name: signedInUser.displayName || "",
-            email: signedInUser.email || "",
-            photo_url: signedInUser.photoURL || "",
-          },
-          error: "",
-        });
+        await signInWithRedirect(auth, provider);
       } catch (error) {
         setAuthEvent(setStateValue, {
           action: "error",
@@ -387,6 +404,8 @@ export default function(component) {
     renderDisabled();
     return;
   }
+
+  syncRedirectResult(config, setStateValue);
 
   if (user?.email) {
     renderLoggedIn();
