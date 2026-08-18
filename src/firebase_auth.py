@@ -265,6 +265,27 @@ function setAuthEvent(setStateValue, payload) {
   });
 }
 
+function currentOrigin() {
+  try {
+    return window.location.origin || "unknown-origin";
+  } catch (error) {
+    return "unknown-origin";
+  }
+}
+
+function topOrigin() {
+  try {
+    return window.top && window.top.location ? window.top.location.origin : "unavailable";
+  } catch (error) {
+    return "cross-origin";
+  }
+}
+
+function decorateAuthError(error) {
+  const message = error?.message || "Google sign-in failed.";
+  return `${message} (component=${currentOrigin()}, top=${topOrigin()})`;
+}
+
 async function syncRedirectResult(config, setStateValue) {
   try {
     const { auth, getRedirectResult } = await getAuthInstance(config);
@@ -287,7 +308,7 @@ async function syncRedirectResult(config, setStateValue) {
     setAuthEvent(setStateValue, {
       action: "error",
       user: null,
-      error: error?.message || "Google sign-in failed.",
+      error: decorateAuthError(error),
     });
   }
 }
@@ -344,7 +365,7 @@ export default function(component) {
         setAuthEvent(setStateValue, {
           action: "error",
           user: null,
-          error: error?.message || "Google sign-in failed.",
+          error: decorateAuthError(error),
         });
       }
     };
@@ -394,7 +415,7 @@ export default function(component) {
         setAuthEvent(setStateValue, {
           action: "error",
           user,
-          error: error?.message || "Sign-out failed.",
+          error: `${error?.message || "Sign-out failed."} (component=${currentOrigin()}, top=${topOrigin()})`,
         });
       }
     };

@@ -1,7 +1,7 @@
 """
 encoder.py - The Ears of the ALM System
 """
-import os, io, csv
+import os, io, csv, subprocess, tempfile
 import numpy as np
 import librosa
 import soundfile as sf
@@ -182,10 +182,43 @@ def load_audio_from_file(path):
     return audio
 
 def load_audio_from_bytes(audio_bytes):
-    audio, sr = sf.read(io.BytesIO(audio_bytes))
-    if audio.ndim > 1: audio = audio.mean(axis=1)
-    if sr != SAMPLE_RATE: audio = librosa.resample(audio, orig_sr=sr, target_sr=SAMPLE_RATE)
-    return audio.astype(np.float32)
+    try:
+        audio, sr = sf.read(io.BytesIO(audio_bytes))
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if sr != SAMPLE_RATE:
+            audio = librosa.resample(audio, orig_sr=sr, target_sr=SAMPLE_RATE)
+        return audio.astype(np.float32)
+    except Exception:
+        # Browser recorders often return WebM/Opus. Convert through ffmpeg if available.
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".webm") as src_tmp:
+                src_tmp.write(audio_bytes)
+                src_path = src_tmp.name
+            dst_path = src_path + ".wav"
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", src_path, "-ac", "1", "-ar", str(SAMPLE_RATE), dst_path],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                audio, sr = sf.read(dst_path)
+                if audio.ndim > 1:
+                    audio = audio.mean(axis=1)
+                if sr != SAMPLE_RATE:
+                    audio = librosa.resample(audio, orig_sr=sr, target_sr=SAMPLE_RATE)
+                return audio.astype(np.float32)
+            finally:
+                for p in (src_path, dst_path):
+                    try:
+                        if p and os.path.exists(p):
+                            os.unlink(p)
+                    except Exception:
+                        pass
+        except Exception:
+            audio, sr = librosa.load(io.BytesIO(audio_bytes), sr=SAMPLE_RATE, mono=True)
+            return audio.astype(np.float32)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

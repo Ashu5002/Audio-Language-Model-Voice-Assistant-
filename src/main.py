@@ -22,6 +22,7 @@ from encoder      import transcribe_audio, load_audio_from_bytes
 from adapter      import build_llm_context
 from actions      import execute_action
 from firebase_auth import load_firebase_config, render_firebase_auth
+from browser_audio import render_browser_audio_recorder
 from mcp_workflow import MCPWorkflow, build_workflow_context
 from music_module import play_song, stop_music, is_music_playing, get_current_song
 from rag_engine import get_rag_context, reload_rag_index
@@ -612,59 +613,55 @@ def play_tts(text: str, lang: str = "en"):
     _tts_edge(clean, lang)   # blocking — waits until audio finishes
 
 
-def speak_in_browser(text: str, lang: str = "en"):
-    """Speak text in the user's browser via the Web Speech API."""
+def synthesize_tts_bytes(text: str, lang: str = "en") -> tuple[bytes | None, str]:
+    """Return spoken audio bytes for browser playback."""
     clean = text.replace("**", "").replace("*", "").strip()
     if not clean:
-        return
+        return None, "audio/mpeg"
 
-    browser_lang_map = {
-        "en": "en-IN",
-        "hi": "hi-IN",
-        "mr": "mr-IN",
-        "gu": "gu-IN",
-        "ta": "ta-IN",
-        "te": "te-IN",
-        "bn": "bn-IN",
-        "kn": "kn-IN",
-        "ml": "ml-IN",
-        "pa": "pa-IN",
-    }
-    speech_lang = browser_lang_map.get(lang, "en-IN")
+    import tempfile, os, asyncio
 
-    import streamlit.components.v1 as stc
+    voice = EDGE_VOICE_MAP.get(lang, "hi-IN-SwaraNeural")
+    tmp_path = None
+    try:
+        import edge_tts
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+        tmp.close()
+        tmp_path = tmp.name
 
-    stc.html(
-        f"""
-        <div style="display:none">
-          <script>
-            (function() {{
-              const text = {json.dumps(clean)};
-              const speechLang = {json.dumps(speech_lang)};
-              const speak = () => {{
-                try {{
-                  if (!("speechSynthesis" in window)) return;
-                  window.speechSynthesis.cancel();
-                  const utterance = new SpeechSynthesisUtterance(text);
-                  utterance.lang = speechLang;
-                  utterance.rate = 1;
-                  utterance.pitch = 1;
-                  window.speechSynthesis.speak(utterance);
-                }} catch (err) {{
-                  console.warn("Browser TTS failed", err);
-                }}
-              }};
-              if (window.speechSynthesis && window.speechSynthesis.getVoices().length) {{
-                speak();
-              }} else if (window.speechSynthesis) {{
-                window.speechSynthesis.onvoiceschanged = speak;
-              }}
-            }})();
-          </script>
-        </div>
-        """,
-        height=0,
-    )
+        async def _synthesize():
+            communicate = edge_tts.Communicate(clean, voice)
+            await communicate.save(tmp_path)
+
+        asyncio.run(_synthesize())
+        with open(tmp_path, "rb") as f:
+            return f.read(), "audio/mpeg"
+    except Exception:
+        try:
+            from gtts import gTTS
+            tts_lang = GTTS_LANG_MAP.get(lang, "hi")
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+            tmp.close()
+            tmp_path = tmp.name
+            gTTS(text=clean, lang=tts_lang, slow=False).save(tmp_path)
+            with open(tmp_path, "rb") as f:
+                return f.read(), "audio/mpeg"
+        except Exception as e:
+            print(f"[TTS] Browser synthesis failed: {e}")
+            return None, "audio/mpeg"
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
+def queue_browser_speech(text: str, lang: str = "en"):
+    audio_bytes, mime_type = synthesize_tts_bytes(text, lang)
+    if audio_bytes:
+        st.session_state.pending_voice_audio = audio_bytes
+        st.session_state.pending_voice_mime = mime_type
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1078,7 +1075,9 @@ for k, v in [("history",[]),("audio_data",None),("auto_trigger",False),
              ("introduced",False),("sm_open",True),("autospeak",True),
              ("page","chat"),("lang_override","auto"),("auth_user",None),
              ("auth_error",""),("last_auth_event_id",""),
-             ("last_browser_audio_sig","")]:
+             ("last_browser_audio_sig",""),
+             ("browser_audio_error",""),("browser_audio_recording",False),
+             ("pending_voice_audio",None),("pending_voice_mime","audio/mpeg")]:
     if k not in st.session_state:
         st.session_state[k] = v
 
@@ -1179,6 +1178,15 @@ _tb_html = (
     '</div>'
 )
 st.markdown(_tb_html, unsafe_allow_html=True)
+
+if st.session_state.pending_voice_audio:
+    st.audio(
+        st.session_state.pending_voice_audio,
+        format=st.session_state.pending_voice_mime or "audio/mpeg",
+        autoplay=True,
+    )
+    st.session_state.pending_voice_audio = None
+
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # 3 COLUMNS
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1388,7 +1396,7 @@ with col_main:
             st.session_state.introduced = True
             st.session_state.history.insert(0, {"role":"intro","content":INTRO_MSG})
             if sd is None:
-                speak_in_browser(INTRO_MSG, "en")
+                queue_browser_speech(INTRO_MSG, "en")
             else:
                 threading.Thread(target=play_tts, args=(INTRO_MSG,"en"), daemon=True).start()
 
@@ -1442,16 +1450,27 @@ with col_main:
             label_visibility="collapsed", key="textq")
 
         if sd is None:
-            st.caption("Browser microphone enabled for cloud use.")
-            browser_audio = st.audio_input("🎙 Browser microphone", key="browser_mic")
-            if browser_audio is not None:
-                audio_bytes = browser_audio.getvalue()
-                audio_sig = hashlib.sha1(audio_bytes).hexdigest()
-                if audio_sig != st.session_state.last_browser_audio_sig:
-                    st.session_state.last_browser_audio_sig = audio_sig
+            browser_audio_state = render_browser_audio_recorder(
+                enabled=True,
+                error_message=st.session_state.get("browser_audio_error", ""),
+                recording=st.session_state.get("browser_audio_recording", False),
+                key="browser_audio_recorder",
+            )
+            browser_event = (browser_audio_state or {}).get("audio_event") or {}
+            browser_event_id = browser_event.get("event_id", "")
+            if browser_event_id and browser_event_id != st.session_state.last_browser_audio_sig:
+                st.session_state.last_browser_audio_sig = browser_event_id
+                if browser_event.get("action") == "recorded":
+                    audio_b64 = browser_event.get("audio_base64", "")
+                    audio_bytes = base64.b64decode(audio_b64) if audio_b64 else b""
                     st.session_state.audio_data = load_audio_from_bytes(audio_bytes)
                     st.session_state.auto_trigger = True
                     st.success("Audio captured in your browser. Processing now...")
+                elif browser_event.get("action") == "error":
+                    st.session_state.browser_audio_error = browser_event.get("error") or "Microphone access failed."
+                    st.error(st.session_state.browser_audio_error)
+        else:
+            st.caption("Browser microphone is available in cloud. Local mic uses your PC.")
 
         r1, r2, r3, r4 = st.columns([1.4, 1, 1, 0.8])
         with r1:
@@ -1677,7 +1696,7 @@ if should_process:
     if auto_speak and reply:
         try:
             if sd is None:
-                speak_in_browser(reply, lang)
+                queue_browser_speech(reply, lang)
             else:
                 # Start TTS as background daemon — don't block UI
                 threading.Thread(target=play_tts, args=(reply, lang), daemon=True).start()
