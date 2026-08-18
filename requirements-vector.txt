@@ -1,0 +1,4 @@
+# Optional packages for semantic vector-database RAG.
+# Install these when you want ChromaDB + sentence-transformer embeddings.
+chromadb==1.0.21
+sentence-transformers==5.1.2

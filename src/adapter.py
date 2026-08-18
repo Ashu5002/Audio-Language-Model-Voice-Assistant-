@@ -61,7 +61,7 @@ def _get_adapter() -> AudioAdapter:
     if _adapter_model is None:
         _adapter_model = AudioAdapter()
         _adapter_model.eval()
-        print("[Adapter] AudioAdapter initialised (random weights) ✓")
+        print("[Adapter] AudioAdapter initialised (random weights)")
     return _adapter_model
 
 
@@ -81,17 +81,8 @@ def build_llm_context(encoder_output: dict) -> str:
     transcript = encoder_output.get("transcript", "")
     language   = encoder_output.get("language", "en")
     acoustic   = encoder_output.get("acoustic", {})
-    mel_tensor = encoder_output.get("mel_embedding", None)
-
-    # ── Adapter projection ────────────────────────────────────────────────
-    adapter     = _get_adapter()
-    audio_vec   = None
-
-    if mel_tensor is not None:
-        with torch.no_grad():
-            audio_vec = adapter(mel_tensor)   # (64,)
-
-    # ── Build context string ──────────────────────────────────────────────
+    # Build context from deterministic detector outputs only. The adapter model
+    # is random unless a trained checkpoint is loaded, so keep it out of prompts.
     events  = acoustic.get("events",  ["speech_only"])
     context = acoustic.get("context", "normal")
 
@@ -107,19 +98,12 @@ def build_llm_context(encoder_output: dict) -> str:
 
     tone_instruction = tone_map.get(context, tone_map["normal"])
 
-    # Adapter vector summary (top-5 activated dimensions)
-    vec_summary = ""
-    if audio_vec is not None:
-        top_vals = audio_vec.abs().topk(5).values.tolist()
-        vec_summary = f"Audio embedding signal strength (top-5): {[round(v,3) for v in top_vals]}"
-
     context_str = f"""
 [AUDIO CONTEXT]
 - Detected language     : {language}
 - Acoustic events       : {', '.join(events)}
 - Environmental context : {context}
 - Tone instruction      : {tone_instruction}
-{vec_summary}
 [USER TRANSCRIPT]
 {transcript}
 """.strip()

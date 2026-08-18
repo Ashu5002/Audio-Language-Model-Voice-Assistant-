@@ -1,7 +1,7 @@
 """
 encoder.py - The Ears of the ALM System
 """
-import os, io
+import os, io, csv
 import numpy as np
 import torch
 import librosa
@@ -33,14 +33,18 @@ def _load_yamnet():
     # Set env so TF Hub uses a clean writable cache
     os.environ.setdefault("TFHUB_CACHE_DIR", cache_dir)
     print("[Encoder] Loading YAMNet from TF Hub...")
-    model = hub.load(YAMNET_URL)
-    print("[Encoder] YAMNet ready ✓")
-    return model
+    try:
+        model = hub.load(YAMNET_URL)
+        print("[Encoder] YAMNet ready")
+        return model
+    except Exception as e:
+        print(f"[Encoder] YAMNet unavailable, using rule-based fallback: {e}")
+        return None
 
 _yamnet = _load_yamnet()
 
 _groq = Groq(api_key=GROQ_API_KEY)
-print("[Encoder] Groq Whisper ready ✓")
+print("[Encoder] Groq Whisper ready")
 
 # ── FULL 521 YAMNet class names ───────────────────────────────────────────────
 YAMNET_CLASSES = [
@@ -128,6 +132,26 @@ YAMNET_CLASSES = [
 "Burp (food)","Sip","Gulp","Nom nom"
 ]
 
+def _load_yamnet_classes(fallback_classes):
+    """
+    Prefer the official class map bundled with the TF Hub model. The local
+    fallback is kept only so the app can still run if TF Hub does not expose it.
+    """
+    try:
+        class_map_path = _yamnet.class_map_path().numpy().decode("utf-8")
+        with tf.io.gfile.GFile(class_map_path) as f:
+            reader = csv.DictReader(f)
+            classes = [row["display_name"] for row in reader]
+        if classes:
+            print(f"[Encoder] Loaded official YAMNet class map ({len(classes)} labels)")
+            return classes
+    except Exception as e:
+        print(f"[Encoder] Official YAMNet class map unavailable: {e}")
+    print(f"[Encoder] Using fallback YAMNet class map ({len(fallback_classes)} labels)")
+    return fallback_classes
+
+YAMNET_CLASSES = _load_yamnet_classes(YAMNET_CLASSES)
+
 def _get_yamnet_name(idx: int) -> str:
     if idx < len(YAMNET_CLASSES):
         return YAMNET_CLASSES[idx]
@@ -177,22 +201,30 @@ def detect_non_speech_events(audio, sr=SAMPLE_RATE):
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # YAMNET — lower threshold so it picks up more sounds
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-def detect_yamnet_events(audio, sr=SAMPLE_RATE, top_k=5, threshold=0.25):
+def detect_yamnet_events(audio, sr=SAMPLE_RATE, top_k=4, threshold=0.50):
     """
     Returns list of (name, pct) tuples.
-    STRICT threshold=0.25 — only report sounds genuinely detected.
+    STRICT threshold=0.50 — only report sounds genuinely detected.
     Speech classes skipped (Whisper handles that) — we focus on BACKGROUND.
-    Emergency classes (siren/alarm) use lower threshold=0.10 so they are never missed.
+    Emergency classes (siren/alarm) use lower threshold=0.08 so they are never missed.
     """
+    # ── NOISE GATE: skip YAMNet entirely if room is near-silent ─────────────
+    import numpy as _np
+    _rms = float(_np.sqrt(_np.mean(audio.astype(_np.float32) ** 2)))
+    if _yamnet is None:
+        print("[YAMNet] Model unavailable - returning rule-based speech fallback")
+        return [("Speech", 75)]
+    if _rms < 0.004:
+        print(f"[YAMNet] Noise gate (rms={_rms:.4f}) - returning Speech only")
+        return [("Speech", 75)]
+
     # All pure-speech class indices to skip
     SPEECH_CLASSES = {0,1,2,3,4,5,6,7,8,9,10,11,12,13}
 
-    # Emergency class indices — detect even at low confidence
-    EMERGENCY_CLASSES = {
-        388,389,390,391,392,  # siren, police car, ambulance, fire truck, civil defense
-        511,512,513,514,515,  # alarm, smoke alarm, car alarm, beeping
-        393,394,              # emergency vehicle, screaming
-    }
+    emergency_keywords = (
+        "siren", "alarm", "smoke detector", "ambulance", "police",
+        "fire engine", "emergency vehicle", "civil defense", "beeping",
+    )
 
     if sr != 16000:
         audio = librosa.resample(audio, orig_sr=sr, target_sr=16000)
@@ -214,11 +246,12 @@ def detect_yamnet_events(audio, sr=SAMPLE_RATE, top_k=5, threshold=0.25):
         # Skip pure speech
         if idx in SPEECH_CLASSES:
             continue
-        # Emergency: lower threshold
-        thr = 0.10 if idx in EMERGENCY_CLASSES else threshold
+        name = _get_yamnet_name(idx)
+        is_emergency = any(kw in name.lower() for kw in emergency_keywords)
+        # Emergency: lower threshold, based on label names instead of brittle indices.
+        thr = 0.08 if is_emergency else threshold
         if score < thr:
             continue  # don't break — emergency might appear lower in list
-        name = _get_yamnet_name(idx)
         if name not in seen:
             pct = min(97, int(score * 100))
             results.append((name, pct))
@@ -246,9 +279,10 @@ def _numpy_to_wav_bytes(audio, sr=SAMPLE_RATE):
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # MAIN PIPELINE
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-def transcribe_audio(audio):
+def transcribe_audio(audio, analysis_audio=None):
     transcript = ""
     language   = "en"
+    acoustic_audio = analysis_audio if analysis_audio is not None else audio
 
     # Step 1: Groq Whisper
     try:
@@ -272,11 +306,11 @@ def transcribe_audio(audio):
             print(f"[Encoder] Local Whisper failed: {e2}")
 
     # Step 2: Rule-based
-    rule_acoustic = detect_non_speech_events(audio)
+    rule_acoustic = detect_non_speech_events(acoustic_audio)
 
     # Step 3: YAMNet
     try:
-        yamnet_events = detect_yamnet_events(audio)
+        yamnet_events = detect_yamnet_events(acoustic_audio)
         print(f"[Encoder] YAMNet: {yamnet_events}")
     except Exception as e:
         print(f"[Encoder] YAMNet error: {e}")
@@ -293,10 +327,10 @@ def transcribe_audio(audio):
         rule_acoustic["context"] = "emergency"
         if "alarm_or_siren" not in rule_acoustic["events"]:
             rule_acoustic["events"].append("alarm_or_siren")
-        print("[Encoder] ⚠ Siren/alarm detected — EMERGENCY")
+        print("[Encoder] Siren/alarm detected - EMERGENCY")
     elif any(kw in y.lower() for y in yamnet_names for kw in music_kw) and rule_acoustic["context"] == "normal":
         rule_acoustic["context"] = "cheerful"
-        print("[Encoder] 🎵 Music detected — CHEERFUL")
+        print("[Encoder] Music detected - CHEERFUL")
 
     return {
         "transcript":    transcript,
@@ -306,5 +340,5 @@ def transcribe_audio(audio):
             "yamnet_events": yamnet_names,
             "yamnet_scored": yamnet_scored,
         },
-        "mel_embedding": extract_mel_embedding(audio),
+        "mel_embedding": extract_mel_embedding(acoustic_audio),
     }

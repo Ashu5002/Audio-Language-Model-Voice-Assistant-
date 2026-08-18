@@ -2,13 +2,17 @@
 main.py — ALM | Deep Learning Audio Language Model
 Run: streamlit run src/main.py
 """
-import os, sys, io, base64, threading
+import os, sys, io, base64, threading, textwrap
 import numpy as np
 import streamlit as st
 from dotenv import load_dotenv
-from groq import Groq
+from groq import Groq, APIConnectionError
 from gtts import gTTS
-import sounddevice as sd
+try:
+    import sounddevice as sd
+except Exception as e:
+    sd = None
+    print(f"[Mic] sounddevice unavailable: {e}")
 
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if SRC_DIR not in sys.path:
@@ -17,13 +21,27 @@ if SRC_DIR not in sys.path:
 from encoder      import transcribe_audio, load_audio_from_bytes
 from adapter      import build_llm_context
 from actions      import execute_action
+from firebase_auth import load_firebase_config, render_firebase_auth
+from mcp_workflow import MCPWorkflow, build_workflow_context
 from music_module import play_song, stop_music, is_music_playing, get_current_song
+from rag_engine import get_rag_context, reload_rag_index
 from styles       import get_css
 
 load_dotenv()
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-LLM_MODEL    = os.getenv("LLM_MODEL", "llama-3.1-8b-instant")
-SAMPLE_RATE  = int(os.getenv("SAMPLE_RATE", 16000))
+
+def get_config_value(key: str, default: str = "") -> str:
+    value = os.getenv(key)
+    if value:
+        return value
+    try:
+        return str(st.secrets.get(key, default))
+    except Exception:
+        return default
+
+
+GROQ_API_KEY = get_config_value("GROQ_API_KEY")
+LLM_MODEL    = get_config_value("LLM_MODEL", "llama-3.1-8b-instant")
+SAMPLE_RATE  = int(get_config_value("SAMPLE_RATE", "16000"))
 
 if not GROQ_API_KEY:
     st.error("Add GROQ_API_KEY to .env"); st.stop()
@@ -71,17 +89,62 @@ GTTS_LANG_MAP = {
     "te":"te","bn":"bn","kn":"kn","ml":"ml","pa":"pa","en":"en",
 }
 
+LANG_OVERRIDE_OPTIONS = {
+    "Auto-detect": "auto",
+    "English": "en",
+    "Hindi": "hi",
+    "Marathi": "mr",
+    "Gujarati": "gu",
+    "Tamil": "ta",
+    "Telugu": "te",
+    "Bengali": "bn",
+    "Kannada": "kn",
+    "Malayalam": "ml",
+    "Punjabi": "pa",
+}
+
+SUPPORTED_LANGS = {"hi","mr","gu","ta","te","bn","kn","ml","pa"}
+
+WHISPER_TO_LANG = {
+    "hi":"hi","mr":"mr","gu":"gu","ta":"ta","te":"te",
+    "bn":"bn","kn":"kn","ml":"ml","pa":"pa",
+    "ur":"hi","ne":"hi","si":"hi","en":"en","english":"en",
+    "hindi":"hi","marathi":"mr","gujarati":"gu","tamil":"ta","telugu":"te",
+    "bengali":"bn","kannada":"kn","malayalam":"ml","punjabi":"pa",
+}
+
+SCRIPT_RANGES = {
+    "ta": [(0x0B80, 0x0BFF)],
+    "te": [(0x0C00, 0x0C7F)],
+    "kn": [(0x0C80, 0x0CFF)],
+    "ml": [(0x0D00, 0x0D7F)],
+    "bn": [(0x0980, 0x09FF)],
+    "pa": [(0x0A00, 0x0A7F)],
+    "gu": [(0x0A80, 0x0AFF)],
+    "dev": [(0x0900, 0x097F)],
+    "arabic": [(0x0600, 0x06FF)],
+}
+
 # ── Whisper writes ALL Indian langs in Devanagari ────────────────────────────
 # These are unique words per language that appear even in Devanagari transcription
 DEVANAGARI_LANG_PATTERNS = {
     "gu": ["छो","माटे","करवा","तयार","मागो","तमें","तमे","अमे","केम","छे",
            "नथी","आवो","खूब","खरेखर","भाशा","शू","वाद","हुँ","माँ","छो"],
     "mr": ["आहे","आहेत","मला","माझे","आपण","काय","कसे","नाही","सांग",
-           "कुठे","होते","करतो","बोलतो","येतो","जातो","आला","गेला","मराठी"],
+           "कुठे","होते","करतो","बोलतो","येतो","जातो","आला","गेला","मराठी","गाणं","लाव","लावा"],
     "hi": ["है","हैं","हूँ","हूं","मैं","तुम","आप","क्या","कैसे","नहीं",
-           "बोलो","करो","हिंदी","यहाँ","वहाँ","कहाँ"],
+           "बोलो","करो","हिंदी","यहाँ","वहाँ","कहाँ","मुझे","गाना","बजाओ","बताओ"],
     "pa": ["ਪੰਜਾਬੀ","ਕੀ","ਮੈਂ","ਤੁਸੀਂ","हां जी","ਹਾਂ","सत श्री","पंजाबी"],
     "bn": ["বাংলা","আমি","তুমি","আপনি","বলো","বাংলা"],
+}
+
+# Whisper may output Hindi/Marathi-like speech in Urdu/Arabic script. The app
+# does not support Urdu as a response language, so classify these into the
+# closest supported Indian language instead of falling back to English.
+ARABIC_SCRIPT_LANG_PATTERNS = {
+    "mr": ["منجے", "मन्जे", "آئی", "اائی"],
+    "hi": ["ہے", "ہیں", "کیا", "کیسے", "میں", "نہیں", "آپ", "تم", "مجھے"],
+    "pa": ["تسی", "مینوں", "کیدا", "کiven", "دسو"],
 }
 
 def detect_language(text: str) -> str:
@@ -95,22 +158,29 @@ def detect_language(text: str) -> str:
     if not text:
         return "en"
 
+    arabic_chars = sum(1 for ch in text if 0x0600 <= ord(ch) <= 0x06FF)
+    if arabic_chars >= 2:
+        arabic_scores = {
+            lang: sum(1 for p in pats if p in text)
+            for lang, pats in ARABIC_SCRIPT_LANG_PATTERNS.items()
+        }
+        best_lang = max(arabic_scores, key=arabic_scores.get)
+        if arabic_scores[best_lang] > 0:
+            print(f"[LangDetect] Arabic-script Whisper output -> {best_lang} scores={arabic_scores}")
+            return best_lang
+        print("[LangDetect] Arabic-script Whisper output -> hi fallback")
+        return "hi"
+
     # ── Layer 1: Unicode script ranges — unambiguous ──────────────────────────
-    SCRIPT_RANGES = {
-        "ta": [(0x0B80, 0x0BFF)],                          # Tamil
-        "te": [(0x0C00, 0x0C7F)],                          # Telugu
-        "kn": [(0x0C80, 0x0CFF)],                          # Kannada
-        "ml": [(0x0D00, 0x0D7F)],                          # Malayalam
-        "bn": [(0x0980, 0x09FF)],                          # Bengali
-        "pa": [(0x0A00, 0x0A7F)],                          # Punjabi (Gurmukhi)
-        "gu": [(0x0A80, 0x0AFF)],                          # Gujarati
-        "hi": [(0x0900, 0x097F)],                          # Devanagari (also Mr/Ne)
-        "mr": [(0x0900, 0x097F)],                          # Devanagari (shared)
+    local_script_ranges = {
+        **{k: v for k, v in SCRIPT_RANGES.items() if k not in ("dev", "arabic")},
+        "hi": SCRIPT_RANGES["dev"],                          # Devanagari (also Mr/Ne)
+        "mr": SCRIPT_RANGES["dev"],                          # Devanagari (shared)
     }
-    counts = {lang: 0 for lang in SCRIPT_RANGES}
+    counts = {lang: 0 for lang in local_script_ranges}
     for ch in text:
         cp = ord(ch)
-        for lang, ranges in SCRIPT_RANGES.items():
+        for lang, ranges in local_script_ranges.items():
             if any(lo <= cp <= hi for lo, hi in ranges):
                 counts[lang] += 1
 
@@ -127,10 +197,10 @@ def detect_language(text: str) -> str:
 
     # Native script keywords per language
     NATIVE_PATTERNS = {
-        "hi": ["है","हैं","हूँ","हूं","मैं","तुम","आप","क्या","कैसे","नहीं","यहाँ","वहाँ","हिंदी","करो","बोलो"],
+        "hi": ["है","हैं","हूँ","हूं","मैं","तुम","आप","क्या","कैसे","नहीं","यहाँ","वहाँ","हिंदी","करो","बोलो","मुझे","गाना","बजाओ","बताओ"],
         "mr": ["आहे","आहेत","मला","माझे","आपण","काय","कसे","नाही","सांग","मराठी","कुठे","होते",
             "तुम्ही","करा","करतो","बोलतो","येतो","जातो","आला","गेला","आपण","बघा","ये","जा",
-            "काम","घर","पाणी","जेवण","उद्या","आज","काल","सांगतो","विचारतो"],
+            "काम","घर","पाणी","जेवण","उद्या","आज","काल","सांगतो","विचारतो","गाणं","लाव","लावा"],
         "gu": ["છे","નથી","શું","ગુજ","હું","તમe","અમe","કેમ","ઠીક","આવો","ગુજરાત"],
         "ta": ["இல்லை","தமிழ்","என்ன","எப்படி","நான்","நீங்கள்","சொல்லு","வாங்க"],
         "te": ["తెలుగు","ఏమిటి","ఎలా","నేను","మీరు","చెప్పు","లేదు"],
@@ -153,14 +223,105 @@ def detect_language(text: str) -> str:
             1 for w in words if f" {w} " in f" {tl} ")
 
     if lang_scores:
-        best_lang  = max(lang_scores, key=lang_scores.get)
-        best_score = lang_scores[best_lang]
-        if best_score >= 1:
+        ranked = sorted(lang_scores.items(), key=lambda item: item[1], reverse=True)
+        best_lang, best_score = ranked[0]
+        second_score = ranked[1][1] if len(ranked) > 1 else 0
+        has_indic_script = any(0x0900 <= ord(ch) <= 0x0D7F for ch in text)
+
+        # Single romanized keywords collide across Indian languages, so require
+        # stronger evidence unless the transcript already contains Indic script.
+        confident_native = has_indic_script and best_score >= 2 and best_score > second_score
+        confident_romanized = best_score >= 2 and best_score > second_score
+        if confident_native or confident_romanized:
             print(f"[LangDetect] Pattern={best_lang} score={best_score} all={lang_scores}")
             return best_lang
 
+        print(f"[LangDetect] Low confidence scores={lang_scores}; deferring to Whisper/default")
+
     print("[LangDetect] Defaulting to English")
     return "en"
+
+
+def detect_script_family(text: str) -> str:
+    if not text:
+        return "none"
+
+    counts = {lang: 0 for lang in SCRIPT_RANGES}
+    for ch in text:
+        cp = ord(ch)
+        for lang, ranges in SCRIPT_RANGES.items():
+            if any(lo <= cp <= hi for lo, hi in ranges):
+                counts[lang] += 1
+
+    best_lang = max(counts, key=counts.get)
+    return best_lang if counts[best_lang] >= 2 else "none"
+
+
+def resolve_language(transcript: str, whisper_raw: str, lang_override: str = "auto"):
+    if lang_override and lang_override != "auto":
+        return lang_override, {
+            "override": lang_override,
+            "text": "skipped",
+            "script": "skipped",
+            "whisper": "skipped",
+            "reason": "manual_override",
+        }
+
+    text_lang = detect_language(transcript)
+    script_lang = detect_script_family(transcript)
+    whisper_lang = WHISPER_TO_LANG.get((whisper_raw or "en").lower().strip(), "en")
+
+    reason = "default_en"
+    final_lang = "en"
+
+    # Exact native scripts are reliable for typed text and for Whisper output
+    # when the ASR language agrees. Tamil/Telugu are special-cased because
+    # Whisper sometimes writes the wrong Dravidian script while detecting the
+    # spoken language correctly.
+    exact_script_langs = {"gu","bn","kn","ml","pa"}
+    if script_lang in exact_script_langs:
+        final_lang = script_lang
+        reason = "exact_script"
+    elif script_lang in {"ta","te"}:
+        if text_lang == script_lang:
+            final_lang = script_lang
+            reason = "dravidian_script_text_agree"
+        elif whisper_lang in {"ta","te"}:
+            final_lang = whisper_lang
+            reason = "dravidian_whisper_over_script"
+        else:
+            final_lang = script_lang
+            reason = "dravidian_script"
+    elif script_lang == "arabic":
+        final_lang = text_lang if text_lang != "en" else (whisper_lang if whisper_lang in SUPPORTED_LANGS else "hi")
+        reason = "arabic_script_supported_fallback"
+    elif script_lang == "dev":
+        # Devanagari is shared by Hindi and Marathi, so use lexical evidence
+        # first, then Whisper as a tiebreaker.
+        if text_lang in {"hi","mr"}:
+            final_lang = text_lang
+            reason = "devanagari_lexical"
+        elif whisper_lang in {"hi","mr"}:
+            final_lang = whisper_lang
+            reason = "devanagari_whisper_tiebreak"
+        else:
+            final_lang = "hi"
+            reason = "devanagari_hi_fallback"
+    elif text_lang in SUPPORTED_LANGS:
+        final_lang = text_lang
+        reason = "romanized_or_keyword"
+    elif whisper_lang in SUPPORTED_LANGS:
+        final_lang = whisper_lang
+        reason = "whisper_supported"
+
+    debug = {
+        "override": lang_override,
+        "text": text_lang,
+        "script": script_lang,
+        "whisper": whisper_lang,
+        "reason": reason,
+    }
+    return final_lang, debug
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -209,24 +370,40 @@ def query_llm(context_str: str, lang: str = "en") -> str:
             f"2-3 sentences max in {lang_name}."
         )
 
-    # Extract just the transcript for cleaner LLM input
-    transcript_only = context_str.split("[ENVIRONMENT]")[0].replace("[USER TRANSCRIPT]","").strip()
-
     messages = [
         {"role": "system", "content": system_msg},
-        {"role": "user",   "content": transcript_only},
+        {"role": "user",   "content": context_str},
     ]
     # Assistant prefix trick — forces the model to continue in correct language
     if lang != "en" and example:
         messages.append({"role": "assistant", "content": example[:8]})
 
-    r = groq_client.chat.completions.create(
-        model=LLM_MODEL,
-        messages=messages,
-        temperature=0.7,
-        max_tokens=300,
-    )
-    reply = r.choices[0].message.content.strip()
+    try:
+        r = groq_client.chat.completions.create(
+            model=LLM_MODEL,
+            messages=messages,
+            temperature=0.7,
+            max_tokens=300,
+        )
+        reply = r.choices[0].message.content.strip()
+    except APIConnectionError as e:
+        print(f"[LLM] Groq connection error: {e}")
+        fallback_replies = {
+            "en": "I can hear you, but I can't reach the Groq service right now. Please try again in a moment.",
+            "hi": "मैं आपकी बात समझ रहा हूँ, लेकिन अभी Groq सेवा से कनेक्ट नहीं हो पा रहा हूँ। कृपया थोड़ी देर में फिर प्रयास करें।",
+            "mr": "मी तुमचं बोलणं समजतोय, पण आत्ता Groq सेवेशी कनेक्ट होत नाहीये. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा.",
+            "gu": "હું તમારી વાત સમજી રહ્યો છું, પરંતુ અત્યારે Groq સેવા સાથે કનેક્ટ થઈ શકતો નથી. કૃપા કરીને થોડીવાર પછી ફરી પ્રયત્ન કરો.",
+            "ta": "நான் உங்கள் பேச்சை புரிந்துகொள்கிறேன், ஆனால் இப்போது Groq சேவையுடன் இணைக்க முடியவில்லை. கொஞ்சம் நேரம் கழித்து மீண்டும் முயற்சிக்கவும்.",
+            "te": "నేను మీ మాట అర్థం చేసుకుంటున్నాను, కానీ ఇప్పుడు Groq సేవకు కనెక్ట్ కావడం లేదు. కొద్దిసేపటి తర్వాత మళ్లీ ప్రయత్నించండి.",
+            "bn": "আমি আপনার কথা বুঝতে পারছি, কিন্তু এখন Groq পরিষেবার সাথে সংযোগ করা যাচ্ছে না। একটু পরে আবার চেষ্টা করুন।",
+            "kn": "ನಾನು ನಿಮ್ಮ ಮಾತನ್ನು ಅರ್ಥಮಾಡಿಕೊಂಡಿದ್ದೇನೆ, ಆದರೆ ಈಗ Groq ಸೇವೆಗೆ ಸಂಪರ್ಕಿಸಲು ಆಗುತ್ತಿಲ್ಲ. ಸ್ವಲ್ಪ ಸಮಯದ ನಂತರ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.",
+            "ml": "ഞാൻ നിങ്ങളുടെ কথা മനസ്സിലാക്കുന്നു, പക്ഷേ ഇപ്പോൾ Groq സേവനവുമായി ബന്ധപ്പെടാൻ കഴിയുന്നില്ല. കുറച്ച് കഴിഞ്ഞ് വീണ്ടും ശ്രമിക്കുക.",
+            "pa": "ਮੈਂ ਤੁਹਾਡੀ ਗੱਲ ਸਮਝ ਰਿਹਾ ਹਾਂ, ਪਰ ਇਸ ਵੇਲੇ Groq ਸੇਵਾ ਨਾਲ ਕਨੈਕਟ ਨਹੀਂ ਹੋ ਸਕਦਾ। ਕਿਰਪਾ ਕਰਕੇ ਥੋੜ੍ਹੀ ਦੇਰ ਬਾਅਦ ਫਿਰ ਕੋਸ਼ਿਸ਼ ਕਰੋ।",
+        }
+        return fallback_replies.get(lang, fallback_replies["en"])
+    except Exception as e:
+        print(f"[LLM] Unexpected Groq error: {e}")
+        return "I hit a temporary AI response error. Please try again."
     # If prefix was added, it may be duplicated — clean it
     if lang != "en" and example and reply.startswith(example[:8]):
         reply = reply  # keep as is, prefix is part of reply now
@@ -234,17 +411,20 @@ def query_llm(context_str: str, lang: str = "en") -> str:
     # Safety: if still English despite instruction, retry with bigger model
     if lang != "en" and reply and all(ord(c) < 128 for c in reply if c.isalpha()):
         print(f"[LLM] Still English, retrying with llama-3.3-70b...")
-        r2 = groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[
-                {"role": "system", "content": system_msg},
-                {"role": "user",   "content": transcript_only},
-                {"role": "assistant", "content": example[:8] if example else ""},
-            ],
-            temperature=0.5,
-            max_tokens=300,
-        )
-        reply = r2.choices[0].message.content.strip()
+        try:
+            r2 = groq_client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=[
+                    {"role": "system", "content": system_msg},
+                    {"role": "user",   "content": context_str},
+                    {"role": "assistant", "content": example[:8] if example else ""},
+                ],
+                temperature=0.5,
+                max_tokens=300,
+            )
+            reply = r2.choices[0].message.content.strip()
+        except Exception as e:
+            print(f"[LLM] Retry model failed: {e}")
 
     print(f"[LLM] lang={lang} | reply={reply[:80]}")
     return reply
@@ -258,13 +438,69 @@ def preprocess_audio(audio_data: np.ndarray) -> np.ndarray:
         return audio_data
     audio = audio_data.astype(np.float32)
     audio = audio - np.mean(audio)
-    rms = np.sqrt(np.mean(audio ** 2))
-    if rms < 0.01:
-        audio = audio * (0.02 / (rms + 1e-6))
+    rms = float(np.sqrt(np.mean(audio ** 2)))
+    target_rms = 0.035
+    if rms > 1e-6:
+        gain = min(4.0, target_rms / rms)
+        audio = audio * gain
     max_vol = np.max(np.abs(audio))
-    if max_vol > 0:
-        audio = audio / max_vol
+    if max_vol > 0.98:
+        audio = audio * (0.98 / max_vol)
     return audio
+
+
+def trim_speech_by_energy(audio_data: np.ndarray, frame_size: int = 512) -> np.ndarray:
+    if audio_data is None or len(audio_data) == 0:
+        return audio_data
+
+    audio = audio_data.astype(np.float32)
+    if len(audio) < frame_size:
+        return audio
+
+    frames = [
+        audio[i:i + frame_size]
+        for i in range(0, len(audio) - frame_size + 1, frame_size)
+    ]
+    rms_values = np.array(
+        [float(np.sqrt(np.mean(frame ** 2))) for frame in frames],
+        dtype=np.float32,
+    )
+    if rms_values.size == 0:
+        return audio
+
+    noise_floor = float(np.percentile(rms_values, 20))
+    speech_threshold = max(noise_floor * 1.8, 0.0035)
+    speech_frames = np.flatnonzero(rms_values > speech_threshold)
+    if speech_frames.size == 0:
+        return audio
+
+    pad_frames = max(1, int(0.25 * SAMPLE_RATE / frame_size))
+    start_frame = max(0, int(speech_frames[0]) - pad_frames)
+    end_frame = min(len(frames), int(speech_frames[-1]) + pad_frames + 1)
+    return audio[start_frame * frame_size:min(len(audio), end_frame * frame_size)]
+
+
+def has_voice_energy(audio_data: np.ndarray, frame_size: int = 512) -> bool:
+    if audio_data is None or len(audio_data) < frame_size:
+        return False
+
+    audio = audio_data.astype(np.float32)
+    frames = [
+        audio[i:i + frame_size]
+        for i in range(0, len(audio) - frame_size + 1, frame_size)
+    ]
+    rms_values = np.array(
+        [float(np.sqrt(np.mean(frame ** 2))) for frame in frames],
+        dtype=np.float32,
+    )
+    if rms_values.size == 0:
+        return False
+
+    noise_floor = float(np.percentile(rms_values, 20))
+    active_threshold = max(noise_floor * 1.8, 0.0035)
+    active_ratio = float(np.mean(rms_values > active_threshold))
+    peak_rms = float(np.max(rms_values))
+    return active_ratio >= 0.08 and peak_rms >= active_threshold * 1.2
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -331,7 +567,7 @@ def _tts_edge(text: str, lang: str):
             await communicate.save(tmp_path)
 
         asyncio.run(_synthesize())
-        print(f"[TTS-EDGE] {voice} → {tmp_path}")
+        print(f"[TTS-EDGE] {voice} -> {tmp_path}")
         _play_audio_file(tmp_path)
         print(f"[TTS-EDGE] Done speaking in {lang}")
 
@@ -354,7 +590,7 @@ def _tts_gtts(text: str, lang: str):
         tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
         obj.save(tmp.name); tmp.close()
         tmp_path = tmp.name
-        print(f"[TTS-GTTS] {lang} → {tmp_path}")
+        print(f"[TTS-GTTS] {lang} -> {tmp_path}")
         _play_audio_file(tmp_path)
     except Exception as e:
         print(f"[TTS-GTTS] Failed: {e}")
@@ -382,54 +618,85 @@ def record_audio(duration: int = 30) -> np.ndarray:
     """
     Records until user stops speaking — just like Gemini/Google Assistant.
     - Waits for speech to begin
-    - Auto-stops after 1.5s of silence post-speech
+    - Auto-stops quickly after speech ends
     - Max 30s safety cap
     """
-    CHUNK        = 512
-    SILENCE_RMS  = 0.008
-    SPEECH_RMS   = 0.02
-    SILENCE_SECS = 1.5
-    MAX_SECS     = 30
+    if sd is None:
+        raise RuntimeError("Microphone recording is unavailable on this server.")
+
+    CHUNK          = 512
+    CALIBRATE_SECS = 0.25
+    SILENCE_SECS   = 0.75
+    MIN_SPEECH_SECS = 0.35
+    TAIL_SECS      = 0.18
+    MAX_SECS       = min(max(duration, 3), 30)
 
     chunks         = []
     speech_started = False
     silent_chunks  = 0
+    speech_chunks  = 0
+    rms_history    = []
+    noise_floor    = None
+    speech_rms     = 0.010
+    silence_rms    = 0.005
+    calibrate_chunks = max(1, int(CALIBRATE_SECS * SAMPLE_RATE / CHUNK))
     silence_limit  = int(SILENCE_SECS * SAMPLE_RATE / CHUNK)
+    min_speech_chunks = max(1, int(MIN_SPEECH_SECS * SAMPLE_RATE / CHUNK))
+    tail_chunks = max(1, int(TAIL_SECS * SAMPLE_RATE / CHUNK))
     max_chunks     = int(MAX_SECS * SAMPLE_RATE / CHUNK)
 
-    print("[Mic] Listening — speak anytime, auto-stops when you finish...")
+    print("[Mic] Listening - speak after the indicator appears; auto-stops after speech...")
 
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
                         dtype="float32", blocksize=CHUNK) as stream:
-        for _ in range(max_chunks):
+        for idx in range(max_chunks):
             chunk, _ = stream.read(CHUNK)
             chunk    = chunk.flatten()
             rms      = float(np.sqrt(np.mean(chunk ** 2)))
+            rms_history.append(rms)
             chunks.append(chunk)
 
+            if idx < calibrate_chunks:
+                if len(chunks) > int(0.4 * SAMPLE_RATE / CHUNK):
+                    chunks.pop(0)
+                continue
+            elif noise_floor is None:
+                calibration = rms_history[:calibrate_chunks]
+                noise_floor = float(np.percentile(calibration, 80)) if calibration else 0.0
+                speech_rms = max(0.006, noise_floor * 2.2)
+                silence_rms = max(0.0035, noise_floor * 1.35)
+                print(f"[Mic] Ready - noise={noise_floor:.4f}, speech={speech_rms:.4f}, silence={silence_rms:.4f}")
+
             if not speech_started:
-                if rms > SPEECH_RMS:
+                if rms > speech_rms:
                     speech_started = True
                     silent_chunks  = 0
-                    print("[Mic] Speech detected — recording...")
+                    speech_chunks  = 1
+                    print(f"[Mic] Speech detected - noise={noise_floor:.4f}, threshold={speech_rms:.4f}")
                 else:
-                    # Keep only last 0.3s of pre-speech audio
-                    if len(chunks) > int(0.3 * SAMPLE_RATE / CHUNK):
+                    # Keep only a short pre-roll before speech starts.
+                    if len(chunks) > int(0.25 * SAMPLE_RATE / CHUNK):
                         chunks.pop(0)
             else:
-                if rms < SILENCE_RMS:
+                if rms < silence_rms:
                     silent_chunks += 1
-                    if silent_chunks >= silence_limit:
-                        print("[Mic] Silence detected — stopping.")
+                    if speech_chunks >= min_speech_chunks and silent_chunks >= silence_limit:
+                        if tail_chunks > 0 and silent_chunks > tail_chunks:
+                            chunks = chunks[:-max(0, silent_chunks - tail_chunks)]
+                        print("[Mic] Silence detected - stopping.")
                         break
                 else:
                     silent_chunks = 0
+                    speech_chunks += 1
 
     if not chunks:
         return np.zeros(SAMPLE_RATE, dtype=np.float32)
 
     audio = np.concatenate(chunks)
-    return preprocess_audio(audio)
+    if not speech_started:
+        print("[Mic] No voice detected in recording window.")
+        return np.zeros(SAMPLE_RATE, dtype=np.float32)
+    return audio.astype(np.float32)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -587,14 +854,34 @@ def build_event_display(rule_events: list, yamnet_events: list) -> str:
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # MAIN PIPELINE
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-def run_pipeline(audio_data, text_q: str):
+def run_pipeline(audio_data, text_q: str, lang_override: str = "auto"):
     transcript     = text_q.strip()
     encoder_output = None
     analysis       = None
+    workflow       = MCPWorkflow()
+    workflow.add(
+        "input_capture",
+        "ok",
+        "Received microphone audio." if audio_data is not None else "Received typed text.",
+    )
 
     if audio_data is not None:
-        audio_data     = preprocess_audio(audio_data)
-        encoder_output = transcribe_audio(audio_data)
+        raw_audio      = audio_data.astype(np.float32)
+        if not has_voice_energy(raw_audio) and not transcript:
+            workflow.add("voice_gate", "blocked", "No clear voice energy detected.")
+            analysis = {
+                "speech": "",
+                "events": "No clear voice energy",
+                "context": "silent",
+                "yamnet_scored": [],
+                "ctx_color": "#8888ff",
+                "debug": "voice_energy_gate_failed",
+                "mcp_workflow": workflow.as_list(),
+            }
+            return None, None, analysis, None, "en"
+        speech_audio   = preprocess_audio(trim_speech_by_energy(raw_audio))
+        encoder_output = transcribe_audio(speech_audio, analysis_audio=raw_audio)
+        workflow.add("audio_encoder", "ok", "Whisper transcription and acoustic analysis completed.")
 
         if encoder_output:
             transcript    = encoder_output.get("transcript", "") or transcript
@@ -621,28 +908,18 @@ def run_pipeline(audio_data, text_q: str):
     if not transcript:
         return None, None, None, None, "en"
 
-    # ── Language detection — 3-way voting ──────────────────────────────────────
-    WHISPER_TO_LANG = {
-        "hi":"hi","mr":"mr","gu":"gu","ta":"ta","te":"te",
-        "bn":"bn","kn":"kn","ml":"ml","pa":"pa",
-        "ur":"hi","ne":"hi","si":"ta","en":"en","english":"en",
-        "hindi":"hi","marathi":"mr","gujarati":"gu","tamil":"ta","telugu":"te",
-        "bengali":"bn","kannada":"kn","malayalam":"ml","punjabi":"pa",
-    }
-    our_lang     = detect_language(transcript)
     whisper_raw  = str((encoder_output or {}).get("language","en") or "en").lower().strip()
-    whisper_lang = WHISPER_TO_LANG.get(whisper_raw, "en")
+    lang, lang_debug = resolve_language(transcript, whisper_raw, lang_override)
+    workflow.add("language_resolver", "ok", f"Resolved response language as {lang}.")
 
-    # Priority: our Unicode/pattern detector > Whisper ISO code > default English
-    # Reason: Whisper sometimes says "en" for Indian languages with light accent
-    if our_lang != "en":
-        lang = our_lang               # our detector found native script → trust it
-    elif whisper_lang != "en":
-        lang = whisper_lang           # Whisper found an Indian language → use it
-    else:
-        lang = "en"                   # both say English → English it is
-
-    print(f"[Pipeline] ours={our_lang} whisper={whisper_lang} final={lang} | '{transcript[:50]}'")
+    print(f"[Pipeline] lang={lang_debug} final={lang} | '{transcript[:50]}'")
+    if analysis is not None:
+        analysis["language_debug"] = (
+            f"override={lang_debug['override']}, text={lang_debug['text']}, "
+            f"script={lang_debug['script']}, whisper={lang_debug['whisper']}, "
+            f"reason={lang_debug['reason']}, final={lang}"
+        )
+        analysis["mcp_workflow"] = workflow.as_list()
 
     # Emergency detection
     yamnet = (encoder_output or {}).get("acoustic", {}).get("yamnet_events", [])
@@ -700,13 +977,38 @@ def run_pipeline(audio_data, text_q: str):
     else:
         context_str = f"[USER TRANSCRIPT]\n{transcript}"
 
+    rag_block, rag_matches = get_rag_context(transcript)
+    if rag_block:
+        workflow.add("rag_retrieval", "ok", f"Retrieved {len(rag_matches)} local knowledge snippet(s).")
+        context_str = f"{context_str}\n\n{rag_block}"
+    else:
+        workflow.add("rag_retrieval", "skipped", "No relevant local knowledge matched.")
+
+    context_str = f"{context_str}\n\n{build_workflow_context(workflow.as_list())}"
     reply         = query_llm(context_str, lang)
+    workflow.add("llm_generation", "ok", f"Generated response with {LLM_MODEL}.")
     action_result = execute_action(reply)
+    workflow.add(
+        "action_router",
+        "ok" if action_result else "skipped",
+        "Executed assistant action." if action_result else "No external action required.",
+    )
     mi = detect_music_intent(reply)
     if mi and mi != "STOP":
         action_result = play_song(mi)
     elif "stopping music" in (reply or "").lower():
         stop_music()
+
+    if analysis is None:
+        analysis = {
+            "speech": transcript,
+            "events": "Typed input",
+            "context": "normal",
+            "yamnet_scored": [],
+            "ctx_color": "#00e5ff",
+        }
+    analysis["rag_matches"] = rag_matches
+    analysis["mcp_workflow"] = workflow.as_list()
 
     return transcript, reply, analysis, action_result, lang
 
@@ -717,7 +1019,9 @@ def run_pipeline(audio_data, text_q: str):
 # SESSION STATE
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 for k, v in [("history",[]),("audio_data",None),("auto_trigger",False),
-             ("introduced",False),("sm_open",True),("autospeak",True),("page","chat")]:
+             ("introduced",False),("sm_open",True),("autospeak",True),
+             ("page","chat"),("lang_override","auto"),("auth_user",None),
+             ("auth_error",""),("last_auth_event_id","")]:
     if k not in st.session_state:
         st.session_state[k] = v
 
@@ -726,113 +1030,204 @@ st.set_page_config(page_title="ALM - Audio Language Model",
                    initial_sidebar_state="collapsed")
 st.markdown(get_css(), unsafe_allow_html=True)
 
+
 import streamlit.components.v1 as stc
 
 music_playing = is_music_playing()
 song_name     = get_current_song() if music_playing else ""
 sm_open       = st.session_state.sm_open
 page          = st.session_state.page
+firebase_config = load_firebase_config()
+auth_user = st.session_state.auth_user or {}
+auth_name = auth_user.get("display_name", "").strip() if auth_user else ""
+auth_email = auth_user.get("email", "").strip() if auth_user else ""
+auth_label = auth_name or auth_email or "Guest"
+auth_badge_html = (
+    '<span style="display:inline-flex;align-items:center;gap:6px;padding:5px 13px;'
+    'border-radius:99px;background:rgba(255,255,255,0.08);'
+    'border:1px solid rgba(255,255,255,0.12);font-size:11px;font-weight:600;'
+    'color:#f9fafb;max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'
+    + ('<span style="width:7px;height:7px;border-radius:50%;background:#60a5fa;'
+       'box-shadow:0 0 8px rgba(96,165,250,0.8);"></span>' if auth_email else
+       '<span style="width:7px;height:7px;border-radius:50%;background:#9ca3af;"></span>')
+    + f'{auth_label}'
+    + '</span>'
+)
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# TOPBAR — stc.html avoids Streamlit wrapping in code block
+# TOPBAR — clean, no f-string nesting issues
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-_mpill = ''
+_mpill_html = ""
 if music_playing:
-    _mpill = ('<div style="display:inline-flex;align-items:center;gap:4px;padding:3px 10px;'
-             'border-radius:99px;background:rgba(109,40,217,0.08);'
-             'border:1px solid rgba(109,40,217,0.2);font-size:11px;color:#6d28d9;font-weight:500;">'
-             f'\u266a {song_name[:15]}...</div>')
+    _mpill_html = (
+        '<span style="display:inline-flex;align-items:center;gap:5px;padding:4px 12px;'
+        'border-radius:99px;background:rgba(109,40,217,0.15);'
+        'border:1px solid rgba(109,40,217,0.3);font-size:11px;color:#c4b5fd;font-weight:600;">'
+        + f'\u266a {song_name[:18]}...'
+        + '</span>'
+    )
 
-_tb = (
-    '<!DOCTYPE html><html><head><style>'
-    '*{box-sizing:border-box;margin:0;padding:0;}'
-    'body{background:#eeeae3;font-family:Segoe UI,Inter,sans-serif;}'
-    '.tb{display:flex;align-items:center;justify-content:space-between;'
-    'padding:10px 20px;border-bottom:1px solid rgba(0,0,0,0.09);background:#eeeae3;}'
-    '.logo{display:flex;align-items:center;gap:9px;}'
-    '.gem{width:30px;height:30px;border-radius:8px;flex-shrink:0;'
+_tb_html = (
+    '<div style="display:flex;align-items:center;justify-content:space-between;'
+    'padding:12px 24px;'
+    'background:linear-gradient(135deg,#1a0533 0%,#0f172a 60%,#052e16 100%);'
+    'border-bottom:1px solid rgba(255,255,255,0.06);margin:0;">'
+
+    # Left: logo + name
+    '<div style="display:flex;align-items:center;gap:12px;">'
+    '<div style="position:relative;width:38px;height:38px;flex-shrink:0;">'
+    '<div style="width:38px;height:38px;border-radius:10px;'
     'background:linear-gradient(135deg,#7c3aed,#2563eb,#059669);'
     'display:flex;align-items:center;justify-content:center;'
-    'font-size:11px;color:white;font-weight:700;}'
-    '.nm{font-size:15px;font-weight:700;color:#1c1c1c;line-height:1.2;}'
-    '.sb{font-size:9.5px;color:#888;}'
-    '.rt{display:flex;align-items:center;gap:8px;}'
-    '.op{display:inline-flex;align-items:center;gap:5px;padding:4px 11px;'
-    'border-radius:99px;background:rgba(5,150,105,0.08);'
-    'border:1px solid rgba(5,150,105,0.2);font-size:11px;font-weight:600;color:#059669;}'
-    '.dot{width:6px;height:6px;border-radius:50%;background:#10b981;flex-shrink:0;}'
-    '</style></head><body>'
-    '<div class="tb">'
-    '<div class="logo">'
-    '<div class="gem">A</div>'
-    '<div><div class="nm">ALM</div><div class="sb">Audio Language Model</div></div>'
+    'box-shadow:0 4px 15px rgba(124,58,237,0.4);">'
+    # mic SVG icon
+    '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">'
+    '<rect x="9" y="2" width="6" height="12" rx="3" fill="white" opacity="0.9"/>'
+    '<path d="M5 11a7 7 0 0 0 14 0" stroke="white" stroke-width="2" stroke-linecap="round"/>'
+    '<line x1="12" y1="18" x2="12" y2="22" stroke="white" stroke-width="2" stroke-linecap="round"/>'
+    '<line x1="9" y1="22" x2="15" y2="22" stroke="white" stroke-width="2" stroke-linecap="round"/>'
+    '</svg>'
     '</div>'
-    '<div class="rt">'
-    + _mpill +
-    '<div class="op"><div class="dot"></div>Online</div>'
-    '</div></div>'
-    '</body></html>'
+    # green online dot
+    '<div style="position:absolute;bottom:-2px;right:-2px;width:11px;height:11px;'
+    'border-radius:50%;background:#10b981;border:2px solid #0f172a;"></div>'
+    '</div>'
+    # ALM name
+    '<div>'
+    '<div style="display:flex;align-items:center;gap:8px;">'
+    '<span style="font-size:20px;font-weight:800;letter-spacing:-0.5px;'
+    'background:linear-gradient(90deg,#a78bfa,#60a5fa,#34d399);'
+    '-webkit-background-clip:text;-webkit-text-fill-color:transparent;">ALM</span>'
+    '<span style="font-size:9px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;'
+    'color:rgba(255,255,255,0.4);padding:2px 7px;border-radius:4px;'
+    'background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.12);">BETA</span>'
+    '</div>'
+    '<div style="font-size:10px;color:rgba(255,255,255,0.4);margin-top:2px;">'
+    'Audio Language Model &nbsp;&middot;&nbsp; 10 Languages'
+    '</div>'
+    '</div>'
+    '</div>'
+
+    # Right: music pill + auth + online
+    '<div style="display:flex;align-items:center;gap:8px;">'
+    + _mpill_html +
+    auth_badge_html +
+    '<span style="display:inline-flex;align-items:center;gap:6px;padding:5px 13px;'
+    'border-radius:99px;background:rgba(16,185,129,0.12);'
+    'border:1px solid rgba(16,185,129,0.25);font-size:11px;font-weight:600;color:#34d399;">'
+    '<span style="width:7px;height:7px;border-radius:50%;background:#10b981;'
+    'box-shadow:0 0 8px #10b981;"></span>Online'
+    '</span>'
+    '</div>'
+    '</div>'
 )
-stc.html(_tb, height=54, scrolling=False)
-
-
+st.markdown(_tb_html, unsafe_allow_html=True)
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # 3 COLUMNS
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 col_sb, col_main, col_sm = st.columns(
     [0.82, 2.95, 1.02] if sm_open else [0.82, 3.92, 0.06])
 
+# Force ALL backgrounds to beige — kills ALL black boxes
+#
+
 # ════════════════════════════════════════════════════════
 # SIDEBAR
 # ════════════════════════════════════════════════════════
 with col_sb:
     spk_status = "ON" if st.session_state.autospeak else "OFF"
-    spk_col    = "#059669" if st.session_state.autospeak else "#dc2626"
+    spk_col    = "#10b981" if st.session_state.autospeak else "#ef4444"
 
-    # Section header
+    # Section header - DARK VERSION
     st.markdown(
-        '<div style="background:#f5f2ec;border-right:1px solid rgba(0,0,0,0.09);'
-        'padding:8px 6px 4px;font-family:Inter,sans-serif;">'
-        '<div style="font-size:8px;font-weight:700;letter-spacing:.1em;'
-        'text-transform:uppercase;color:#bbb;padding:2px 4px 6px;">ASSISTANT</div>'
+        '<div style="background:#1a1a1c; border-bottom:1px solid rgba(255,255,255,0.05);'
+        'padding:8px 6px 4px; font-family:Inter,sans-serif;">'
+        '<div style="font-size:8px; font-weight:700; letter-spacing:.1em;'
+        'text-transform:uppercase; color:#6b7280; padding:2px 4px 6px;">ASSISTANT</div>'
         '</div>',
         unsafe_allow_html=True)
 
-    # Real clickable navigation buttons
+    auth_component_state = render_firebase_auth(
+        firebase_config,
+        st.session_state.auth_user,
+        st.session_state.auth_error,
+    )
+    auth_event = (auth_component_state or {}).get("auth_event") or {}
+    auth_event_id = auth_event.get("event_id", "")
+    if auth_event_id and auth_event_id != st.session_state.last_auth_event_id:
+        st.session_state.last_auth_event_id = auth_event_id
+        action = auth_event.get("action")
+        if action == "login":
+            st.session_state.auth_user = auth_event.get("user") or {}
+            st.session_state.auth_error = ""
+            st.rerun()
+        if action == "logout":
+            st.session_state.auth_user = None
+            st.session_state.auth_error = ""
+            st.rerun()
+        if action == "error":
+            st.session_state.auth_error = auth_event.get("error") or "Google sign-in failed."
+            st.rerun()
+
+    if st.session_state.auth_user and st.session_state.auth_user.get("email"):
+        st.markdown(
+            textwrap.dedent(f"""
+            <div style="padding:7px 2px 0;color:#9ca3af;font-size:10px;line-height:1.5;">
+              Signed in as <span style="color:#e9d5ff;font-weight:600;">{st.session_state.auth_user.get("email")}</span>
+            </div>
+            """),
+            unsafe_allow_html=True,
+        )
+
+    # Navigation buttons
     nav_pages = [
-        ("💬  Conversation", "chat"),
-        ("🎵  Music",        "music"),
-        ("📋  History",      "history"),
-        ("⚙️  Settings",    "settings"),
+        ("💬   Conversation", "chat"),
+        ("🎵   Music",        "music"),
+        ("📋   History",      "history"),
+        ("⚙️   Settings",     "settings"),
     ]
     for lbl, pg in nav_pages:
-        is_active = (page == pg)
-        if st.button(lbl, key=f"nav_{pg}", use_container_width=True,
-                     type="primary" if is_active else "secondary"):
+        is_active = (st.session_state.page == pg)
+        btn_type = "primary" if is_active else "secondary"
+        if st.button(lbl, key=f"nav_{pg}", use_container_width=True, type=btn_type):
             st.session_state.page = pg
             st.rerun()
 
-    # Languages + powered by (display only)
+    # Languages + powered by - DARK VERSION
     st.markdown(
-        '<div style="background:#f5f2ec;border-right:1px solid rgba(0,0,0,0.09);'
-        'padding:4px 6px;font-family:Inter,sans-serif;margin-top:4px;">'
-        '<div style="font-size:8px;font-weight:700;letter-spacing:.1em;'
-        'text-transform:uppercase;color:#bbb;padding:8px 4px 4px;">LANGUAGES</div>'
-        '<div style="padding:4px 4px;border-radius:7px;background:#ede9fe;'
-        'color:#6d28d9;font-size:11.5px;font-weight:500;margin-bottom:3px;">🌐 Auto-detect</div>'
-        '<div style="color:#888;font-size:10.5px;line-height:1.9;padding:0 2px;">'
+        '<div style="background:#111113; padding:4px 6px; font-family:Inter,sans-serif; margin-top:4px;">'
+        '<div style="font-size:8px; font-weight:700; letter-spacing:.1em;'
+        'text-transform:uppercase; color:#6b7280; padding:8px 4px 4px;">LANGUAGES</div>'
+        # The Language Box Fix
+        '<div style="padding:6px 10px; border-radius:8px; background:rgba(109,40,217,0.2);'
+        'color:#a78bfa; border:1px solid rgba(109,40,217,0.3); font-size:11.5px; font-weight:600; margin-bottom:8px;">'
+        '🌐 Auto-detect</div>'
+        '<div style="color:#9ca3af; font-size:10.5px; line-height:1.8; padding:0 4px;">'
         '🇮🇳 Hindi &nbsp;·&nbsp; Marathi &nbsp;·&nbsp; Gujarati<br>'
         '🇮🇳 Tamil &nbsp;·&nbsp; Telugu &nbsp;·&nbsp; Kannada<br>'
         '🇮🇳 Malayalam &nbsp;·&nbsp; Bengali &nbsp;·&nbsp; Punjabi</div>'
-        '<div style="font-size:8px;font-weight:700;letter-spacing:.1em;'
-        'text-transform:uppercase;color:#bbb;padding:10px 4px 4px;">POWERED BY</div>'
-        '<div style="color:#888;font-size:10.5px;line-height:1.9;padding:0 2px;">'
+        '<div style="font-size:8px; font-weight:700; letter-spacing:.1em;'
+        'text-transform:uppercase; color:#6b7280; padding:12px 4px 4px;">POWERED BY</div>'
+        '<div style="color:#6b7280; font-size:10px; line-height:1.8; padding:0 4px;">'
         '⚡ Groq Whisper<br>🧠 Llama 3.1 70B<br>🎯 YAMNet 521</div>'
-        '<div style="border-top:1px solid rgba(0,0,0,0.09);margin-top:8px;padding:6px 4px 2px;">'
-        f'<span style="color:#888;font-size:10.5px;">🔊 Voice &nbsp;</span>'
-        f'<span style="font-size:10px;color:{spk_col};font-weight:700;">{spk_status}</span>'
+        '<div style="border-top:1px solid rgba(255,255,255,0.05); margin-top:10px; padding:8px 4px 2px;">'
+        f'<span style="color:#9ca3af; font-size:10.5px;">🔊 Voice &nbsp;</span>'
+        f'<span style="font-size:10px; color:{spk_col}; font-weight:700;">{spk_status}</span>'
         '</div></div>',
         unsafe_allow_html=True)
+
+    selected_lang_label = next(
+        label for label, code in LANG_OVERRIDE_OPTIONS.items()
+        if code == st.session_state.lang_override
+    )
+    selected_lang_label = st.selectbox(
+        "Language",
+        list(LANG_OVERRIDE_OPTIONS.keys()),
+        index=list(LANG_OVERRIDE_OPTIONS.keys()).index(selected_lang_label),
+        key="lang_override_label",
+        help="Use Auto-detect normally. For the presentation, choose a language if auto-detect is uncertain.",
+    )
+    st.session_state.lang_override = LANG_OVERRIDE_OPTIONS[selected_lang_label]
 
 
 
@@ -888,7 +1283,7 @@ with col_main:
         else:
             sq = st.text_input("Song name", placeholder="Tum Hi Ho, Kesariya, Shape of You...",
                                key="sq_inp")
-            if st.button("▶ Play", type="primary", key="mp") and sq:
+            if st.button("▶  Play Song", key="mp") and sq:
                 r = play_song(sq)
                 st.session_state.history.append({"role":"action","content":r})
                 st.rerun()
@@ -979,15 +1374,15 @@ with col_main:
                         f'<div class="msg-alm"><div class="msg-label">ALM</div>{txt}</div></div>{extra}',
                         unsafe_allow_html=True)
 
-        text_q = st.text_area("", height=58,
+        text_q = st.text_area("Input", height=58,
             placeholder="Speak or type in any language (Hindi, Marathi, English...)",
             label_visibility="collapsed", key="textq")
 
-        r1, r2, r3, r4 = st.columns([1.6, 1, 1, 0.8])
+        r1, r2, r3, r4 = st.columns([1.4, 1, 1, 0.8])
         with r1:
-            send_btn = st.button("▶ Process", type="primary", key="procbtn", use_container_width=True)
+            send_btn = st.button("▶  Process", key="procbtn", use_container_width=True)
         with r2:
-            if st.button("🎙 Mic", type="primary", key="recbtn", use_container_width=True):
+            if st.button("🎙  Record", key="recbtn", use_container_width=True):
                 with st.spinner("🎙 Listening... speak now, auto-stops!"):
                     st.session_state.audio_data = record_audio()
                 st.session_state.auto_trigger = True
@@ -1019,6 +1414,7 @@ with col_sm:
                  help="Toggle Sound Monitor", use_container_width=True):
         st.session_state.sm_open = not sm_open
         st.rerun()
+
 
     if not sm_open:
         st.stop()
@@ -1183,7 +1579,11 @@ if should_process:
         st.warning("\u26a0\ufe0f No input — click Mic or type something!"); st.stop()
 
     with st.spinner("\U0001f9e0 ALM is thinking..."):
-        transcript, reply, analysis, action, lang = run_pipeline(audio_data, text_q)
+        transcript, reply, analysis, action, lang = run_pipeline(
+            audio_data,
+            text_q,
+            st.session_state.lang_override,
+        )
 
     if not transcript:
         st.warning("Could not detect speech. Speak clearly or type!"); st.stop()
@@ -1197,12 +1597,10 @@ if should_process:
     st.session_state.history.append({"role":"assistant", "content": reply})
 
     if auto_speak and reply:
+        # Start TTS as background daemon — don't block UI
         try:
-            wc  = len(reply.split())
-            sec = max(2.0, (wc / 130) * 60 + 1.0)
-            t   = threading.Thread(target=play_tts, args=(reply, lang), daemon=False)
-            t.start(); t.join(timeout=sec + 3)
+            threading.Thread(target=play_tts, args=(reply, lang), daemon=True).start()
         except Exception as e:
             print(f"[TTS] {e}")
 
-    st.rerun()
+    st.rerun()  # Show text immediately, TTS plays in background

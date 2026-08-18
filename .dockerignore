@@ -1,0 +1,17 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+*.log
+.env
+.streamlit/secrets.toml
+data/vector_store
+models
+streamlit.log
+streamlit.err.log
+streamlit.out.log
+*.mp3
+*.wav
+~$*

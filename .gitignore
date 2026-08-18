@@ -1,5 +1,6 @@
 # Ignore environment variables
 .env
+.streamlit/secrets.toml
 
 # Ignore virtual environments
 .venv/
@@ -9,7 +10,12 @@ venv/
 *.mp3
 *.wav
 models/
+data/vector_store/
 
 # Ignore Python cache
 __pycache__/
 *.pyc
+
+# Ignore logs and temporary Office files
+*.log
+~$*
