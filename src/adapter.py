@@ -13,42 +13,51 @@ Architecture:
        ↓  Serialised to context string for LLM prompt
 """
 
-import torch
-import torch.nn as nn
 import numpy as np
 from typing import Optional
+
+try:
+    import torch
+    import torch.nn as nn
+except Exception as e:
+    torch = None
+    nn = None
+    print(f"[Adapter] Torch unavailable; learned adapter fallback disabled: {e}")
 
 
 # ── Model Definition ─────────────────────────────────────────────────────────
 
-class AudioAdapter(nn.Module):
-    """
-    Lightweight 2-layer MLP that projects Mel features into a
-    compact semantic space. Weights are randomly initialised here
-    (training pipeline is in train_adapter.py).
-    """
-
-    def __init__(self, input_dim: int = 128, hidden_dim: int = 256, output_dim: int = 64):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(hidden_dim, output_dim),
-            nn.Tanh(),
-        )
-
-    def forward(self, mel_tensor: torch.Tensor) -> torch.Tensor:
+if torch is not None:
+    class AudioAdapter(nn.Module):
         """
-        Args:
-            mel_tensor: shape (128, T)  — output of encoder.extract_mel_embedding()
-        Returns:
-            projected:  shape (64,)
+        Lightweight 2-layer MLP that projects Mel features into a
+        compact semantic space. Weights are randomly initialised here
+        (training pipeline is in train_adapter.py).
         """
-        # Global average pooling across time axis → (128,)
-        pooled    = mel_tensor.mean(dim=-1)
-        projected = self.net(pooled)
-        return projected
+
+        def __init__(self, input_dim: int = 128, hidden_dim: int = 256, output_dim: int = 64):
+            super().__init__()
+            self.net = nn.Sequential(
+                nn.Linear(input_dim, hidden_dim),
+                nn.ReLU(),
+                nn.Dropout(0.1),
+                nn.Linear(hidden_dim, output_dim),
+                nn.Tanh(),
+            )
+
+        def forward(self, mel_tensor: torch.Tensor) -> torch.Tensor:
+            """
+            Args:
+                mel_tensor: shape (128, T)  — output of encoder.extract_mel_embedding()
+            Returns:
+                projected:  shape (64,)
+            """
+            # Global average pooling across time axis -> (128,)
+            pooled    = mel_tensor.mean(dim=-1)
+            projected = self.net(pooled)
+            return projected
+else:
+    AudioAdapter = None
 
 
 # ── Singleton instance ────────────────────────────────────────────────────────
@@ -57,6 +66,8 @@ _adapter_model: Optional[AudioAdapter] = None
 
 
 def _get_adapter() -> AudioAdapter:
+    if AudioAdapter is None:
+        raise RuntimeError("Torch is not installed, so AudioAdapter is unavailable.")
     global _adapter_model
     if _adapter_model is None:
         _adapter_model = AudioAdapter()

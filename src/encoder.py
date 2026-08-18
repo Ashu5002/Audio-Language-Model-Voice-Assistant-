@@ -3,22 +3,35 @@ encoder.py - The Ears of the ALM System
 """
 import os, io, csv
 import numpy as np
-import torch
 import librosa
 import soundfile as sf
 from dotenv import load_dotenv
+
+try:
+    import torch
+except Exception as e:
+    torch = None
+    print(f"[Encoder] Torch unavailable, mel embeddings will use NumPy fallback: {e}")
 
 load_dotenv()
 SAMPLE_RATE  = int(os.getenv("SAMPLE_RATE", 16000))
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 
-import tensorflow as tf
-import tensorflow_hub as hub
+try:
+    import tensorflow as tf
+    import tensorflow_hub as hub
+except Exception as e:
+    tf = None
+    hub = None
+    print(f"[Encoder] TensorFlow/YAMNet unavailable, acoustic fallback enabled: {e}")
 from groq import Groq
 
 # ── Clear corrupted YAMNet cache and reload cleanly ──────
 def _load_yamnet():
     import shutil, tempfile
+    if hub is None:
+        print("[Encoder] TF Hub unavailable, skipping YAMNet load")
+        return None
     YAMNET_URL = "https://tfhub.dev/google/yamnet/1"
     # Delete any corrupted cached version
     cache_dir = os.path.join(tempfile.gettempdir(), "tfhub_modules")
@@ -137,6 +150,9 @@ def _load_yamnet_classes(fallback_classes):
     Prefer the official class map bundled with the TF Hub model. The local
     fallback is kept only so the app can still run if TF Hub does not expose it.
     """
+    if _yamnet is None or tf is None:
+        print(f"[Encoder] Using fallback YAMNet class map ({len(fallback_classes)} labels)")
+        return fallback_classes
     try:
         class_map_path = _yamnet.class_map_path().numpy().decode("utf-8")
         with tf.io.gfile.GFile(class_map_path) as f:
@@ -267,6 +283,8 @@ def extract_mel_embedding(audio, sr=SAMPLE_RATE):
     mel    = librosa.feature.melspectrogram(y=audio, sr=sr, n_mels=128, fmax=8000)
     mel_db = librosa.power_to_db(mel, ref=np.max)
     mel_db = (mel_db - mel_db.min()) / (mel_db.max() - mel_db.min() + 1e-8)
+    if torch is None:
+        return mel_db.astype(np.float32)
     return torch.tensor(mel_db, dtype=torch.float32)
 
 def _numpy_to_wav_bytes(audio, sr=SAMPLE_RATE):
