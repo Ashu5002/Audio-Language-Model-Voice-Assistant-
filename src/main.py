@@ -2,7 +2,7 @@
 main.py — ALM | Deep Learning Audio Language Model
 Run: streamlit run src/main.py
 """
-import os, sys, io, base64, threading, textwrap
+import os, sys, io, base64, threading, textwrap, hashlib, json
 import numpy as np
 import streamlit as st
 from dotenv import load_dotenv
@@ -42,6 +42,7 @@ def get_config_value(key: str, default: str = "") -> str:
 GROQ_API_KEY = get_config_value("GROQ_API_KEY")
 LLM_MODEL    = get_config_value("LLM_MODEL", "openai/gpt-oss-20b")
 SAMPLE_RATE  = int(get_config_value("SAMPLE_RATE", "16000"))
+LLM_DISPLAY  = LLM_MODEL.split("/")[-1]
 
 if not GROQ_API_KEY:
     st.error("Add GROQ_API_KEY to .env"); st.stop()
@@ -611,6 +612,61 @@ def play_tts(text: str, lang: str = "en"):
     _tts_edge(clean, lang)   # blocking — waits until audio finishes
 
 
+def speak_in_browser(text: str, lang: str = "en"):
+    """Speak text in the user's browser via the Web Speech API."""
+    clean = text.replace("**", "").replace("*", "").strip()
+    if not clean:
+        return
+
+    browser_lang_map = {
+        "en": "en-IN",
+        "hi": "hi-IN",
+        "mr": "mr-IN",
+        "gu": "gu-IN",
+        "ta": "ta-IN",
+        "te": "te-IN",
+        "bn": "bn-IN",
+        "kn": "kn-IN",
+        "ml": "ml-IN",
+        "pa": "pa-IN",
+    }
+    speech_lang = browser_lang_map.get(lang, "en-IN")
+
+    import streamlit.components.v1 as stc
+
+    stc.html(
+        f"""
+        <div style="display:none">
+          <script>
+            (function() {{
+              const text = {json.dumps(clean)};
+              const speechLang = {json.dumps(speech_lang)};
+              const speak = () => {{
+                try {{
+                  if (!("speechSynthesis" in window)) return;
+                  window.speechSynthesis.cancel();
+                  const utterance = new SpeechSynthesisUtterance(text);
+                  utterance.lang = speechLang;
+                  utterance.rate = 1;
+                  utterance.pitch = 1;
+                  window.speechSynthesis.speak(utterance);
+                }} catch (err) {{
+                  console.warn("Browser TTS failed", err);
+                }}
+              }};
+              if (window.speechSynthesis && window.speechSynthesis.getVoices().length) {{
+                speak();
+              }} else if (window.speechSynthesis) {{
+                window.speechSynthesis.onvoiceschanged = speak;
+              }}
+            }})();
+          </script>
+        </div>
+        """,
+        height=0,
+    )
+
+
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # RECORDING — Smart auto-stop like Gemini (no fixed timer)
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1021,7 +1077,8 @@ def run_pipeline(audio_data, text_q: str, lang_override: str = "auto"):
 for k, v in [("history",[]),("audio_data",None),("auto_trigger",False),
              ("introduced",False),("sm_open",True),("autospeak",True),
              ("page","chat"),("lang_override","auto"),("auth_user",None),
-             ("auth_error",""),("last_auth_event_id","")]:
+             ("auth_error",""),("last_auth_event_id",""),
+             ("last_browser_audio_sig","")]:
     if k not in st.session_state:
         st.session_state[k] = v
 
@@ -1209,7 +1266,7 @@ with col_sb:
         '<div style="font-size:8px; font-weight:700; letter-spacing:.1em;'
         'text-transform:uppercase; color:#6b7280; padding:12px 4px 4px;">POWERED BY</div>'
         '<div style="color:#6b7280; font-size:10px; line-height:1.8; padding:0 4px;">'
-        '⚡ Groq Whisper<br>🧠 Llama 3.1 70B<br>🎯 YAMNet 521</div>'
+        f'⚡ Groq Whisper<br>🧠 {LLM_DISPLAY}<br>🎯 YAMNet 521</div>'
         '<div style="border-top:1px solid rgba(255,255,255,0.05); margin-top:10px; padding:8px 4px 2px;">'
         f'<span style="color:#9ca3af; font-size:10.5px;">🔊 Voice &nbsp;</span>'
         f'<span style="font-size:10px; color:{spk_col}; font-weight:700;">{spk_status}</span>'
@@ -1298,15 +1355,18 @@ with col_main:
         st.write("")
         new_spk = st.toggle("🔊 Voice Response (TTS)", value=st.session_state.autospeak)
         st.session_state.autospeak = new_spk
-        st.markdown('''
+        st.markdown(
+            f'''
         <div style="margin-top:12px;padding:14px;background:white;border-radius:12px;
           border:1px solid rgba(0,0,0,0.09);font-size:13px;color:#555;line-height:1.8;">
           <div style="font-weight:600;color:#1c1c1c;margin-bottom:6px;">About ALM</div>
           🎓 Ashish Laxman Navtake · Roll: 20242MCA0038<br>
           📚 MCA — Deep Learning Based Audio Language Model<br>
           🎯 Speech + Non-Speech Understanding Together<br>
-          ⚡ Groq Whisper + Llama 3.1 + YAMNet 521 + Edge TTS
-        </div>''', unsafe_allow_html=True)
+          ⚡ Groq Whisper + {LLM_DISPLAY} + YAMNet 521 + Browser/Edge TTS
+        </div>''',
+            unsafe_allow_html=True,
+        )
         st.write("")
         if st.button("🗑 Clear All Chat Data", key="clr_all"):
             st.session_state.history = []
@@ -1327,7 +1387,10 @@ with col_main:
         if not st.session_state.introduced:
             st.session_state.introduced = True
             st.session_state.history.insert(0, {"role":"intro","content":INTRO_MSG})
-            threading.Thread(target=play_tts, args=(INTRO_MSG,"en"), daemon=True).start()
+            if sd is None:
+                speak_in_browser(INTRO_MSG, "en")
+            else:
+                threading.Thread(target=play_tts, args=(INTRO_MSG,"en"), daemon=True).start()
 
         chat_box = st.container(height=400, border=False)
         with chat_box:
@@ -1378,15 +1441,30 @@ with col_main:
             placeholder="Speak or type in any language (Hindi, Marathi, English...)",
             label_visibility="collapsed", key="textq")
 
+        if sd is None:
+            st.caption("Browser microphone enabled for cloud use.")
+            browser_audio = st.audio_input("🎙 Browser microphone", key="browser_mic")
+            if browser_audio is not None:
+                audio_bytes = browser_audio.getvalue()
+                audio_sig = hashlib.sha1(audio_bytes).hexdigest()
+                if audio_sig != st.session_state.last_browser_audio_sig:
+                    st.session_state.last_browser_audio_sig = audio_sig
+                    st.session_state.audio_data = load_audio_from_bytes(audio_bytes)
+                    st.session_state.auto_trigger = True
+                    st.success("Audio captured in your browser. Processing now...")
+
         r1, r2, r3, r4 = st.columns([1.4, 1, 1, 0.8])
         with r1:
             send_btn = st.button("▶  Process", key="procbtn", use_container_width=True)
         with r2:
-            if st.button("🎙  Record", key="recbtn", use_container_width=True):
-                with st.spinner("🎙 Listening... speak now, auto-stops!"):
-                    st.session_state.audio_data = record_audio()
-                st.session_state.auto_trigger = True
-                st.rerun()
+            if sd is not None:
+                if st.button("🎙  Record", key="recbtn", use_container_width=True):
+                    with st.spinner("🎙 Listening... speak now, auto-stops!"):
+                        st.session_state.audio_data = record_audio()
+                    st.session_state.auto_trigger = True
+                    st.rerun()
+            else:
+                st.button("🎙  Browser Mic", key="recbtn_disabled", use_container_width=True, disabled=True)
         with r3:
             if music_playing:
                 if st.button("⏹ Stop", key="stopbtn", use_container_width=True):
@@ -1555,8 +1633,8 @@ with col_sm:
         f'<div class="sr"><div class="sk">RMS Energy</div><div class="sv" style="color:{rms_col};">{rms_val}</div></div>'
         '<div class="sr"><div class="sk">Sample Rate</div><div class="sv">16,000 Hz</div></div>'
         '<div class="sr"><div class="sk">ASR</div><div class="sv" style="color:#6d28d9;">Whisper \u26a1</div></div>'
-        '<div class="sr"><div class="sk">LLM</div><div class="sv" style="color:#6d28d9;">Llama 3.1</div></div>'
-        '<div class="sr"><div class="sk">TTS</div><div class="sv">Edge Neural</div></div>'
+        f'<div class="sr"><div class="sk">LLM</div><div class="sv" style="color:#6d28d9;">{LLM_DISPLAY}</div></div>'
+        f'<div class="sr"><div class="sk">TTS</div><div class="sv">{"Browser speech" if sd is None else "Edge Neural"}</div></div>'
         '</div></div></body></html>'
     )
     stc.html(sm_html, height=660, scrolling=True)
@@ -1597,9 +1675,12 @@ if should_process:
     st.session_state.history.append({"role":"assistant", "content": reply})
 
     if auto_speak and reply:
-        # Start TTS as background daemon — don't block UI
         try:
-            threading.Thread(target=play_tts, args=(reply, lang), daemon=True).start()
+            if sd is None:
+                speak_in_browser(reply, lang)
+            else:
+                # Start TTS as background daemon — don't block UI
+                threading.Thread(target=play_tts, args=(reply, lang), daemon=True).start()
         except Exception as e:
             print(f"[TTS] {e}")
 
