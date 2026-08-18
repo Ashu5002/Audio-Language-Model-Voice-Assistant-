@@ -40,7 +40,7 @@ def get_config_value(key: str, default: str = "") -> str:
 
 
 GROQ_API_KEY = get_config_value("GROQ_API_KEY")
-LLM_MODEL    = get_config_value("LLM_MODEL", "llama-3.1-8b-instant")
+LLM_MODEL    = get_config_value("LLM_MODEL", "openai/gpt-oss-20b")
 SAMPLE_RATE  = int(get_config_value("SAMPLE_RATE", "16000"))
 
 if not GROQ_API_KEY:
@@ -413,7 +413,7 @@ def query_llm(context_str: str, lang: str = "en") -> str:
         print(f"[LLM] Still English, retrying with llama-3.3-70b...")
         try:
             r2 = groq_client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model="openai/gpt-oss-120b",
                 messages=[
                     {"role": "system", "content": system_msg},
                     {"role": "user",   "content": context_str},

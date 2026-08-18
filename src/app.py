@@ -26,7 +26,7 @@ from music_module import play_song, stop_music, is_music_playing, get_current_so
 
 load_dotenv()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY","")
-LLM_MODEL    = os.getenv("LLM_MODEL","llama-3.1-8b-instant")
+LLM_MODEL    = os.getenv("LLM_MODEL","openai/gpt-oss-20b")
 SAMPLE_RATE  = 16000
 
 groq_client = Groq(api_key=GROQ_API_KEY)

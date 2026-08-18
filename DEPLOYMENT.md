@@ -37,6 +37,10 @@ crashing.
 Vector RAG packages are optional. Install `requirements-vector.txt` only on a
 server with enough RAM and normal PyPI access.
 
+Groq model note: `llama-3.1-8b-instant` is deprecated for free/developer usage,
+so the app now defaults to `openai/gpt-oss-20b`. If you set a custom model in
+secrets or environment variables, make sure it is still supported in Groq.
+
 ## GCP Cloud Run Deployment
 
 Use Cloud Run when you want a production-style GCP deployment. This project is
